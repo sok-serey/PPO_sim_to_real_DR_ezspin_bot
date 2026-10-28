@@ -5,3 +5,8 @@ venv/
 runs/
 *.egg-info/
 MUJOCO_LOG.TXT
+# EzSpin drivers copied in by deploy/sync_ezspin.sh
+deploy/ezspin_rl_balancer/imu.*
+deploy/ezspin_rl_balancer/can.*
+deploy/ezspin_rl_balancer/balancer_pinouts.h
+deploy/ezspin_rl_balancer/src/

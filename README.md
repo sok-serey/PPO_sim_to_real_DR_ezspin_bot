@@ -11,6 +11,7 @@ balance_bot/
   env.py                   Gymnasium env  (BalanceBot-v0)
 train.py                   PPO training
 play.py                    Watch a trained policy in the MuJoCo viewer
+deploy/                    Run the policy on the EzSpin robot (ESP32 firmware + exporter)
 ```
 
 ## Quick reference
@@ -77,6 +78,16 @@ mjpython play.py runs/<run>/best_model.zip --cmd-vel 0.3   # if trained with --c
 **macOS note:** use `mjpython` (installed with the `mujoco` package) for anything
 that opens the viewer. Training runs with plain `python`. On Apple Silicon keep
 `--device cpu`, because small MLP policies train faster on CPU than on MPS.
+
+## Deploy to the real robot
+
+See [deploy/README.md](deploy/README.md): export the policy to a C header, flash the
+EzSpin ESP32 firmware, and calibrate the signs before enabling.
+
+```bash
+deploy/sync_ezspin.sh
+python deploy/export_policy.py runs/ppo_full/best_model.zip
+```
 
 ## Web viewer
 
