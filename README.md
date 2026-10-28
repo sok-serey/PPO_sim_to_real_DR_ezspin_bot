@@ -13,6 +13,34 @@ train.py                   PPO training
 play.py                    Watch a trained policy in the MuJoCo viewer
 ```
 
+## Quick reference
+
+```bash
+source .venv/bin/activate
+
+# Train in the background, log to a file
+nohup python train.py --run-dir runs/ppo_full > runs/ppo_full.log 2>&1 &
+tail -f runs/ppo_full.log                  # progress (Ctrl+C stops tail, not training)
+grep "Eval num_timesteps" runs/ppo_full.log | tail -3   # latest eval scores
+pgrep -af train.py                         # still training? (no output = done)
+
+# Watch
+nohup python web_viewer.py > runs/web_viewer.log 2>&1 &              # http://<machine-ip>:8000
+nohup tensorboard --logdir runs --bind_all > runs/tensorboard.log 2>&1 &  # http://<machine-ip>:6006
+python play.py runs/ppo_full/best_model.zip                          # MuJoCo desktop window
+hostname -I                                # this machine's IP
+
+# Stop background processes
+pkill -f web_viewer.py; pkill -f tensorboard; pkill -f train.py
+
+# Save a trained model to git (runs/ is ignored, so force-add)
+git add -f runs/ppo_full/best_model.zip runs/ppo_full/final_model.zip
+git commit -m "Update trained policy" && git push
+```
+
+A run is finished when the log ends with `Saved to runs/<run>`. Eval reward near
+1000 means it balanced for the full 10 s episode every time.
+
 ## Setup
 
 ```bash
