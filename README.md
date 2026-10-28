@@ -50,6 +50,17 @@ mjpython play.py runs/<run>/best_model.zip --cmd-vel 0.3   # if trained with --c
 that opens the viewer. Training runs with plain `python`. On Apple Silicon keep
 `--device cpu`, because small MLP policies train faster on CPU than on MPS.
 
+## Web viewer
+
+Watch the newest trained policy in a browser from any device on your network
+(it reloads automatically while training). No GPU or display is needed on the
+server, because the browser renders the STL meshes with three.js.
+
+```bash
+python web_viewer.py                    # http://<machine-ip>:8000
+tensorboard --logdir runs --bind_all    # http://<machine-ip>:6006
+```
+
 ## Environment
 
 | | |
