@@ -1,20 +1,34 @@
 # Deploy to the EzSpin robot
 
 Run the trained PPO policy on the [EzSpin balancing bot](https://github.com/sok-serey/ezspin_balancing_bot-)
-(ESP32, MPU6050, two GM4108 BLDC motors on SimpleFOC). The policy replaces
-EzSpin's cascaded PID. The network runs on the ESP32 at 100 Hz, the same rate as
-the simulator, and no PC is needed.
+(ESP32, MPU6050, two GM4108 BLDC motors on SimpleFOC).
+
+The sketch **is EzSpin's own firmware** (`ezspin_robot_balancing.ino`) with the
+policy added next to its cascaded PID. Hardware setup, IMU, CAN, Bluetooth,
+gain tuning, enable/disable and loop timing are all EzSpin's code. `R` switches
+between the RL policy and the original PID, so the PID stays available as a
+known-good fallback. The policy runs on every IMU packet, at about 100 Hz, which is the
+simulator's control rate.
 
 ```
 deploy/
   export_policy.py          trained .zip -> ezspin_rl_balancer/policy_weights.h
-  sync_ezspin.sh            copies EzSpin's IMU/CAN/pinout drivers into the sketch
+  sync_ezspin.sh            copies EzSpin's imu/can/pinouts + MPU6050 library into the sketch
   ezspin_rl_balancer/
-    ezspin_rl_balancer.ino  main sketch: same hardware setup as EzSpin, policy instead of PID
+    ezspin_rl_balancer.ino  EzSpin's .ino + RL additions (diff it against the original)
     rl_config.h             sign/axis mapping, volts per action, safety limits
     policy.h / policy.cpp   network forward pass (10 -> 64 -> 64 -> 2, tanh)
     policy_weights.h        generated weights + self-test vectors
 ```
+
+Changes from EzSpin's `.ino`:
+- **Starts disabled.** `balancing_enabled = false` is the only original line changed.
+- **RL controller:** `readObservation()`, `rlUpdate()` and `rlLog()`, plus an
+  `else if (use_rl)` branch in `loop()` beside the PID branch.
+- **Safe enable:** in RL mode, `E` is refused unless the robot is held near
+  balance, and the motors cut off past 0.6 rad, the same limit used in training.
+- **New commands:** `R`, `L`, `Z` and `AV` added to EzSpin's `handleTuning()`.
+- **Self-test:** the network is checked at boot.
 
 ## ⚠️ Read first: this policy was trained for a different robot
 
@@ -63,53 +77,47 @@ Checked to compile with esp32 core 3.0.7, Simple FOC 2.4.0 and ESP32-TWAI-CAN 1.
 ## 2. Commands
 
 Serial monitor at 250000 baud, or the Bluetooth terminal `FOCBalancer`.
-The robot boots **disabled**.
+All of EzSpin's commands still work, and the robot boots **disabled** in RL mode.
 
 | Command | Action |
 |---|---|
-| `E` | Enable. Refused unless pitch is within 0.15 rad of balance |
-| `D` | Disable, motors 0 V |
-| `T` | Dry run: policy runs and logs, motors stay at 0 V |
-| `L` | Toggle a CSV log at 20 Hz: `t_ms`, 10 obs, 2 actions, enabled |
-| `Z` | Current pitch becomes the balance point (hold the robot there first) |
-| `BP<rad>` | Set the balance pitch |
-| `AV<volts>` | Volts per unit action (default 6) |
-| `J<volts>` | Jog both wheels for 0.5 s. Positive must drive **forward** |
-| `K<volts>` | Jog slot 0 +V, slot 1 −V. Positive must turn **left** |
-| `?` | Status and current observation |
+| `E` / `D` | Enable / disable (EzSpin). In RL mode, `E` is refused unless pitch is within 0.15 rad of balance |
+| `SP` `SI` `SD` `VP` `VI` `FC` | PID gains (EzSpin, used in PID mode) |
+| `?` | Gains and status (EzSpin), plus the RL controller state |
+| `R` | Toggle RL policy / PID (only while disabled) |
+| `L` | Toggle RL CSV log at about 20 Hz: `t_ms`, 10 obs, 2 actions, enabled. It also runs while disabled, so it works as a dry run |
+| `Z` | Current pitch becomes the RL balance point (hold the robot there first) |
+| `AV<volts>` | Volts per unit of RL action (default 6, which is also the PID's limit) |
 
-CAN keeps EzSpin's IDs: `0x010` enables or disables, and `0x020` carries the velocity command
-(linear.x is used only if exported with `--command-vel`; angular.z is ignored).
-The robot also cuts the motors by itself if pitch or roll goes more than 0.6 rad
-from balance, the same limit used in training.
+CAN works as in EzSpin: `0x010` enables or disables, and `0x020` carries the velocity command.
+In RL mode, linear.x is used only if exported with `--command-vel`, and angular.z is ignored.
 
-## 3. Calibration (wheels off the ground)
+## 3. Calibration (robot disabled, `L` on)
 
 Every sign has to match the simulator, or the policy will push the robot over
-instead of catching it. Put the robot on a stand with the wheels free, send `L`,
-and check each row. Fix any that is wrong in `rl_config.h`.
-
-Pick a **forward** direction first. Everything else is defined from it.
+instead of catching it. "Forward" means the way positive voltage drives the
+robot, which is the same convention as EzSpin's working PID. Fix any wrong row in `rl_config.h`.
 
 | Do this | Expect | If wrong, flip |
 |---|---|---|
-| `J1` | both wheels spin as if driving forward | `FORWARD_SIGN` |
-| during `J1` | `wheel0`, `wheel1` positive | `FORWARD_SIGN` (shaft velocity) |
-| `K1` | robot would turn left (right wheel forward) | `SLOT0_MOTOR` (1 ↔ 2) |
 | tilt the top forward | `pitch` increases | `PITCH_SIGN` |
 | tilt the top forward | `pitch_rate` positive while moving | `GYRO_PITCH_SIGN` (or `GYRO_PITCH_AXIS`) |
 | tilt the top to the right | `roll` and `roll_rate` positive | `ROLL_SIGN`, `GYRO_ROLL_SIGN` |
-| rotate it left (CCW from above) | `yaw_rate` positive | `GYRO_YAW_SIGN` |
+| push it forward along the floor | `wheel0` and `wheel1` positive | `FORWARD_SIGN` |
+| turn it left in place by hand (CCW from above) | `yaw_rate` positive, `wheel0` positive, `wheel1` negative | `GYRO_YAW_SIGN`; `SLOT0_MOTOR` (1 ↔ 2) if the wheels are swapped |
 
 Then hold the robot at the point where it balances on its own, send `Z`, and
-check that `?` shows `pitch_err` ≈ 0.
+check that `?` shows `rl_pitch_err` ≈ 0.
 
 ## 4. First run
 
-1. **Dry run:** send `T` and `L`, then tilt the robot by hand. When it tips
+1. **Dry run:** with the robot disabled and `L` on, tilt it by hand. When it tips
    forward, both `act0` and `act1` should go positive, driving the wheels under
    it. If they go the other way, one of the signs above is wrong.
-2. **Live run:** hold the robot upright with the wheels on the floor, have a
+2. **PID check:** `R` to switch to PID, then `E`. EzSpin's original controller
+   should balance as before. This confirms the hardware and wiring. Then `D`, and
+   `R` again to go back to RL.
+3. **Live run (RL):** hold the robot upright with the wheels on the floor, have a
    hand ready to catch it, send `E`, and release gently. `D` stops it.
-3. If it oscillates or is sluggish, try `AV` between 3 and 6. If it never
+4. If it oscillates or is sluggish, try `AV` between 3 and 6. If it never
    balances, retrain with EzSpin's model (see the warning above).

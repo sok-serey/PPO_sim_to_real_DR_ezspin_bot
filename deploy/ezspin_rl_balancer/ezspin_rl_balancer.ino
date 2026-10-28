@@ -1,10 +1,3 @@
-// ─────────────────────────────────────────────────────────────────────────────
-// EzSpin RL balancer: runs the PPO policy trained in balance_bot_rl on the
-// EzSpin ESP32 board, in place of the cascaded PID in ezspin_robot_balancing.
-//
-// imu.*, can.*, balancer_pinouts.h and src/ are copied unchanged from the
-// EzSpin repo by deploy/sync_ezspin.sh. Read deploy/README.md before powering.
-// ─────────────────────────────────────────────────────────────────────────────
 #include <SimpleFOC.h>
 #include "balancer_pinouts.h"
 #include "imu.h"
@@ -16,20 +9,104 @@
 
 BluetoothSerial bluetooth;
 
-// ── From imu.cpp ──────────────────────────────────────────────────────────────
+// ── From imu.cpp (RL observation) ─────────────────────────────────────────────
 extern MPU6050 mpu;
 extern float   ypr[3];
 
 // ─────────────────────────────────────────────────────────────────────────────
-// State shared with can.cpp (same names as the original firmware)
-// CAN ID 0x010: data[0] = 0x01 enable, 0x00 disable
-// CAN ID 0x020: linear.x, angular.z (only linear.x is used, and only if the
-//               policy was trained with --command-vel)
+// BALANCING ENABLE FLAG
+// Set via CAN ID 0x010 (defined in can.h):
+//   data[0] = 0x01 → enable  (R2 on gamepad)
+//   data[0] = 0x00 → disable (L2 on gamepad)
+// Serial command: 'E' = enable, 'D' = disable
 // ─────────────────────────────────────────────────────────────────────────────
-volatile bool  balancing_enabled = false;   // starts DISABLED, unlike the PID firmware
-volatile float cmd_vel_linear    = 0.0f;
-volatile float cmd_vel_angular   = 0.0f;
+// RL: starts disabled so an untested policy never runs at power-on.
+volatile bool balancing_enabled = false;
 
+// ─────────────────────────────────────────────────────────────────────────────
+// JOYSTICK cmd_vel — received via CAN ID 0x020
+//   cmd_vel_linear  = linear.x  [m/s]  — forward/back
+//   cmd_vel_angular = angular.z [rad/s] — turn left/right
+//
+// How they affect balancing:
+//   linear  → added to velocity setpoint in outer loop
+//             robot leans forward/back to achieve the commanded speed
+//   angular → voltage difference between motors for turning
+//             motor1 gets +turn, motor2 gets -turn
+// ─────────────────────────────────────────────────────────────────────────────
+volatile float cmd_vel_linear  = 0.0f;
+volatile float cmd_vel_angular = 0.0f;
+
+// Scale factors — tune to match your robot's speed
+#define CMD_VEL_LINEAR_SCALE  15.0f   // 1.0 m/s cmd → 1.0 rad/s velocity setpoint
+#define CMD_VEL_ANGULAR_SCALE 1.5f   // 1.0 rad/s cmd → 0.5 V difference between motors
+
+// ─────────────────────────────────────────────────────────────────────────────
+// LOW PASS FILTER
+// ─────────────────────────────────────────────────────────────────────────────
+struct MyLPF {
+  float Tf;
+  float _y;
+  unsigned long _prev_us;
+
+  MyLPF(float tf) : Tf(tf), _y(0.0f), _prev_us(0) {}
+
+  float operator()(float x) {
+    unsigned long now = micros();
+    float dt = (float)(now - _prev_us) * 1e-6f;
+    if (_prev_us == 0 || dt <= 0.0f || dt > 0.5f) {
+      _prev_us = now; _y = x; return _y;
+    }
+    _prev_us = now;
+    _y = _y + (x - _y) * dt / (Tf + dt);
+    return _y;
+  }
+
+  void reset() { _y = 0.0f; _prev_us = 0; }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PID CONTROLLER
+// Constructor order: (Kp, Ki, Kd, integral_limit, output_limit)
+// D term on error — matches SimpleFOC pid.cpp exactly
+// ─────────────────────────────────────────────────────────────────────────────
+struct MyPID {
+  float Kp, Ki, Kd;
+  float integral_limit;
+  float output_limit;
+  float _integral;
+  float _prev_error;
+  unsigned long _prev_us;
+
+  MyPID(float kp, float ki, float kd, float integ_lim, float out_lim)
+    : Kp(kp), Ki(ki), Kd(kd),
+      integral_limit(integ_lim), output_limit(out_lim),
+      _integral(0.0f), _prev_error(0.0f), _prev_us(0) {}
+
+  float operator()(float error) {
+    unsigned long now = micros();
+    float dt = (float)(now - _prev_us) * 1e-6f;
+    if (_prev_us == 0 || dt <= 0.0f || dt > 0.5f) {
+      _prev_us = now; _prev_error = error; return 0.0f;
+    }
+    _prev_us = now;
+    float P = Kp * error;
+    _integral += Ki * error * dt;
+    _integral  = constrain(_integral, -integral_limit, integral_limit);
+    float D = Kd * (error - _prev_error) / dt;
+    _prev_error = error;
+    return constrain(P + _integral + D, -output_limit, output_limit);
+  }
+
+  void reset() {
+    _integral = 0.0f; _prev_error = 0.0f; _prev_us = 0;
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ENCODERS & MOTORS
+// NOTE: named 'motor' and 'motor2' to match can.cpp extern
+// ─────────────────────────────────────────────────────────────────────────────
 MagneticSensorSPI encoder1 = MagneticSensorSPI(AS5147_SPI, 15);
 MagneticSensorSPI encoder2 = MagneticSensorSPI(AS5147_SPI, 16);
 
@@ -38,6 +115,9 @@ BLDCMotor motor2 = BLDCMotor(11);
 BLDCDriver3PWM driver1 = BLDCDriver3PWM(MOT1_A, MOT1_B, MOT1_C, MOT1_EN);
 BLDCDriver3PWM driver2 = BLDCDriver3PWM(MOT2_A, MOT2_B, MOT2_C, MOT2_EN);
 
+// ─────────────────────────────────────────────────────────────────────────────
+// CAN motor targets — defined here, extern'd in can.h
+// ─────────────────────────────────────────────────────────────────────────────
 float       target_position  = 0.0f;
 float       target_velocity  = 0.0f;
 float       target_torque    = 0.0f;
@@ -49,47 +129,37 @@ float       target_torque2   = 0.0f;
 MessageType current_mode2    = CONTROL_TORQUE;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// RL controller state
+// CONTROLLERS  (Kp, Ki, Kd, integral_limit, output_limit)
 // ─────────────────────────────────────────────────────────────────────────────
-float obs[POLICY_OBS_DIM];
-float action[POLICY_ACT_DIM];
-float prev_action[POLICY_ACT_DIM] = {0.0f, 0.0f};
+MyPID pid_stb(18.0f, 60.0f, 0.4f, 50000.0f, 6.0f      );  // inner: full PID
+MyPID pid_vel(0.01f, 0.03f, 0.0f, 10000.0f, _PI/10.0f );  // outer: PI
 
+MyLPF lpf_pitch_cmd(0.07f);
+
+float target_pitch = 0.0f;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// RL POLICY — alternative to the cascaded PID above, switched with 'R'
+// Runs on every IMU packet, like the PID (~100 Hz, the simulator's rate).
+// ─────────────────────────────────────────────────────────────────────────────
+bool  use_rl           = true;
+bool  rl_log           = false;
 float volts_per_action = VOLTS_PER_ACTION;
-float balance_pitch    = 0.0f;   // real robot's balance pitch (PITCH_SIGN * getPitchIMU()), set with Z or BP
-bool  dry_run          = false;  // run the policy, print, but keep motors at 0 V
-bool  logging          = false;
+float balance_pitch    = 0.0f;   // PITCH_SIGN * getPitchIMU() where the robot balances, set with 'Z'
 
-float         jog_volts[2]  = {0.0f, 0.0f};  // per policy slot
-unsigned long jog_until_ms  = 0;
+float obs[POLICY_OBS_DIM];
+float rl_action[POLICY_ACT_DIM];
+float prev_action[POLICY_ACT_DIM] = {0.0f, 0.0f};
+static uint32_t rl_steps = 0;
 
-static unsigned long lastControlUs  = 0;
-static unsigned long lastFeedbackUs = 0;
-const  unsigned long FEEDBACK_US    = 10000;  // 100 Hz
-static uint32_t      step_count     = 0;
-static uint32_t      overrun_count  = 0;
-
-// ── Policy slot (0 = right wheel / sim -y, 1 = left) → EzSpin motor ─────────
+// Policy slot 0 = right wheel (sim -y side), slot 1 = left wheel
 BLDCMotor& slotMotor(int slot) {
   return ((slot == 0) == (SLOT0_MOTOR == 1)) ? motor : motor2;
 }
 
-void setSlotVolts(int slot, float volts) {
-  slotMotor(slot).target = constrain(FORWARD_SIGN * volts, -VOLTAGE_LIMIT, VOLTAGE_LIMIT);
-}
-
-void broadcast(const char* msg) {
-  Serial.println(msg);
-  bluetooth.println(msg);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Observation, in the exact order and units of BalanceBotEnv._get_obs():
+// Observation in the order and units of BalanceBotEnv._get_obs():
 //   pitch, roll, pitch_rate, roll_rate, yaw_rate,
 //   0.1 * wheel_vel slot0, 0.1 * wheel_vel slot1, cmd_vel, prev_action[2]
-// The policy was trained balancing at POLICY_PITCH_EQ, so the real balance
-// pitch is shifted onto it.
-// ─────────────────────────────────────────────────────────────────────────────
 void readObservation() {
   int16_t g[3];
   mpu.getRotation(&g[0], &g[1], &g[2]);
@@ -107,157 +177,139 @@ void readObservation() {
   obs[9] = prev_action[1];
 }
 
-float pitchError() { return obs[0] - POLICY_PITCH_EQ; }
+float rlPitchError() { return obs[0] - POLICY_PITCH_EQ; }
+
+// Runs even while disabled, so 'L' doubles as a dry run.
+void rlUpdate() {
+  readObservation();
+  policyForward(obs, rl_action);
+  for (int i = 0; i < POLICY_ACT_DIM; i++) rl_action[i] = constrain(rl_action[i], -1.0f, 1.0f);
+}
+
+// CSV at ~20 Hz: t_ms, 10 obs, 2 actions, enabled
+void rlLog() {
+  if (!rl_log || rl_steps++ % 5 != 0) return;
+  Serial.printf("%lu", millis());
+  for (int i = 0; i < POLICY_OBS_DIM; i++) Serial.printf(",%.4f", obs[i]);
+  Serial.printf(",%.4f,%.4f,%d\n", rl_action[0], rl_action[1], (int)balancing_enabled);
+}
+
+// ── CAN encoder feedback timing ───────────────────────────────────────────────
+static unsigned long lastFeedbackUs = 0;
+const  unsigned long FEEDBACK_US    = 10000;  // 100 Hz
 
 // ─────────────────────────────────────────────────────────────────────────────
-// STOP / ENABLE — called from serial commands and can.cpp
+// STOP MOTORS — zero torque + reset all controllers
 // ─────────────────────────────────────────────────────────────────────────────
 void stopMotors() {
   motor.target  = 0.0f;
   motor2.target = 0.0f;
+  pid_stb.reset();
+  pid_vel.reset();
+  lpf_pitch_cmd.reset();
+  target_pitch = 0.0f;
   prev_action[0] = prev_action[1] = 0.0f;
-  broadcast("[RL] DISABLED — motors zeroed");
+  Serial.println(F("[BAL] DISABLED — motors zeroed"));
+  bluetooth.println(F("[BAL] DISABLED — motors zeroed"));
 }
 
 void enableBalancing() {
-  readObservation();
-  if (fabsf(pitchError()) > ARM_ANGLE) {
-    char buf[96];
-    snprintf(buf, sizeof(buf), "[RL] not enabled: pitch error %.3f rad, hold within %.2f of balance",
-             pitchError(), ARM_ANGLE);
-    broadcast(buf);
-    return;
-  }
-  prev_action[0] = prev_action[1] = 0.0f;
-  jog_until_ms = 0;
-  dry_run = false;
-  balancing_enabled = true;
-  broadcast("[RL] ENABLED — policy driving motors");
-}
-
-void disableBalancing(const char* why) {
-  balancing_enabled = false;
-  stopMotors();
-  if (why) broadcast(why);
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// CONTROL STEP — 100 Hz, matching the simulator's control rate
-// ─────────────────────────────────────────────────────────────────────────────
-void controlStep() {
-  readObservation();
-  bool run_policy = balancing_enabled || dry_run;
-
-  if (run_policy) {
-    policyForward(obs, action);
-    for (int i = 0; i < POLICY_ACT_DIM; i++) {
-      action[i] = constrain(action[i], -1.0f, 1.0f);
-      prev_action[i] = action[i];
-    }
-  } else {
-    action[0] = action[1] = 0.0f;
-  }
-
-  if (balancing_enabled) {
-    // Same termination as the sim: beyond this the policy has never been trained.
-    if (fabsf(pitchError()) > FALL_ANGLE || fabsf(obs[1]) > FALL_ANGLE) {
-      disableBalancing("[RL] FELL — pitch/roll past FALL_ANGLE");
+  if (use_rl) {
+    rlUpdate();
+    if (fabsf(rlPitchError()) > ARM_ANGLE) {
+      Serial.printf("[RL] not enabled: pitch error %.3f rad, hold within %.2f of balance\n", rlPitchError(), ARM_ANGLE);
+      bluetooth.printf("[RL] not enabled: pitch error %.3f rad, hold within %.2f of balance\n", rlPitchError(), ARM_ANGLE);
       return;
     }
-    setSlotVolts(0, action[0] * volts_per_action);
-    setSlotVolts(1, action[1] * volts_per_action);
-  } else if (millis() < jog_until_ms) {
-    setSlotVolts(0, jog_volts[0]);
-    setSlotVolts(1, jog_volts[1]);
-  } else {
-    motor.target  = 0.0f;
-    motor2.target = 0.0f;
   }
-
-  // CSV at 20 Hz: t_ms, 10 obs, 2 actions, enabled
-  if (logging && step_count % 5 == 0) {
-    Serial.printf("%lu", millis());
-    for (int i = 0; i < POLICY_OBS_DIM; i++) Serial.printf(",%.4f", obs[i]);
-    Serial.printf(",%.4f,%.4f,%d\n", action[0], action[1], (int)balancing_enabled);
-  }
-  step_count++;
+  prev_action[0] = prev_action[1] = 0.0f;
+  pid_stb.reset();
+  pid_vel.reset();
+  lpf_pitch_cmd.reset();
+  target_pitch = 0.0f;
+  balancing_enabled = true;
+  Serial.println(F("[BAL] ENABLED — balancing started"));
+  bluetooth.println(F("[BAL] ENABLED — balancing started"));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// COMMANDS  (Serial Monitor @ 250000 or Bluetooth "FOCBalancer")
-//   E        → enable (only if held within ARM_ANGLE of balance)
-//   D        → disable, motors 0 V
-//   T        → toggle dry run: policy runs and logs, motors stay at 0 V
-//   L        → toggle CSV log (t_ms, 10 obs, 2 actions, enabled)
-//   Z        → current pitch becomes the balance pitch (hold robot at its balance point)
-//   BP0.02   → set balance pitch (rad)
-//   AV6      → volts per unit action
-//   J1.0     → jog both wheels at +1.0 V for 0.5 s (should drive FORWARD)
-//   K1.0     → jog slot0 +1.0 V, slot1 -1.0 V for 0.5 s (should turn LEFT)
-//   ?        → status
+// TUNING  (Serial Monitor or Bluetooth terminal)
+//   E       → enable balancing
+//   D       → disable balancing
+//   SP18    → pid_stb Kp      SI60   → pid_stb Ki     SD0.4  → pid_stb Kd
+//   VP0.01  → pid_vel Kp      VI0.03 → pid_vel Ki
+//   FC0.07  → lpf_pitch_cmd Tf
+//   ?       → print all gains
+// RL:
+//   R       → toggle RL policy / PID (only while disabled)
+//   L       → toggle RL CSV log (also works while disabled = dry run)
+//   Z       → current pitch becomes the RL balance pitch
+//   AV6     → RL volts per unit action
 // ─────────────────────────────────────────────────────────────────────────────
-void printStatus(Stream& port) {
-  port.printf("enabled=%d dry_run=%d log=%d  volts_per_action=%.2f  balance_pitch=%.4f\n",
-              (int)balancing_enabled, (int)dry_run, (int)logging, volts_per_action, balance_pitch);
-  port.printf("policy pitch_eq=%.4f uses_cmd_vel=%d  pitch_err=%.4f roll=%.4f  overruns=%lu\n",
-              POLICY_PITCH_EQ, POLICY_USES_CMD_VEL, pitchError(), obs[1], overrun_count);
-  port.printf("obs:");
-  for (int i = 0; i < POLICY_OBS_DIM; i++) port.printf(" %.3f", obs[i]);
-  port.printf("\n");
+void printGains(Stream& port) {
+  port.printf("stb  Kp=%.3f Ki=%.3f Kd=%.4f  integ_lim=%.0f out_lim=%.2f\n",
+              pid_stb.Kp, pid_stb.Ki, pid_stb.Kd,
+              pid_stb.integral_limit, pid_stb.output_limit);
+  port.printf("vel  Kp=%.4f Ki=%.4f  integ_lim=%.0f out_lim=%.4f\n",
+              pid_vel.Kp, pid_vel.Ki,
+              pid_vel.integral_limit, pid_vel.output_limit);
+  port.printf("lpf  cmd_Tf=%.3f\n", lpf_pitch_cmd.Tf);
+  port.printf("enabled=%d  lin=%.3f  ang=%.3f\n",
+              balancing_enabled, (float)cmd_vel_linear, (float)cmd_vel_angular);
+  port.printf("controller=%s  volts_per_action=%.2f  balance_pitch=%.4f  policy_pitch_eq=%.4f  rl_pitch_err=%.4f\n",
+              use_rl ? "RL" : "PID", volts_per_action, balance_pitch, POLICY_PITCH_EQ, rlPitchError());
 }
 
-void startJog(float v0, float v1, Stream& port) {
-  if (balancing_enabled) { port.println(F("[RL] disable first (D)")); return; }
-  jog_volts[0] = constrain(v0, -VOLTAGE_LIMIT, VOLTAGE_LIMIT);
-  jog_volts[1] = constrain(v1, -VOLTAGE_LIMIT, VOLTAGE_LIMIT);
-  jog_until_ms = millis() + 500;
-}
-
-void handleCommands(Stream& port) {
+void handleTuning(Stream& port) {
   if (!port.available()) return;
   String line = port.readStringUntil('\n');
   line.trim();
   if (line.length() == 0) return;
 
-  char  c   = toupper(line[0]);
-  float val = line.substring(1).toFloat();
-
-  if (line.equalsIgnoreCase("E"))      enableBalancing();
-  else if (line.equalsIgnoreCase("D")) disableBalancing(nullptr);
-  else if (line.equalsIgnoreCase("T")) {
+  if (line.equalsIgnoreCase("E")) { enableBalancing();                       return; }
+  if (line.equalsIgnoreCase("D")) { balancing_enabled = false; stopMotors(); return; }
+  if (line[0] == '?')            { printGains(Serial); printGains(bluetooth); return; }
+  if (line.equalsIgnoreCase("R")) {
     if (balancing_enabled) { port.println(F("[RL] disable first (D)")); return; }
-    dry_run = !dry_run;
-    port.printf("[RL] dry run %s\n", dry_run ? "ON (motors stay at 0 V)" : "OFF");
+    use_rl = !use_rl;
+    printGains(port);
+    return;
   }
-  else if (line.equalsIgnoreCase("L")) {
-    logging = !logging;
-    if (logging) Serial.println(F("t_ms,pitch,roll,pitch_rate,roll_rate,yaw_rate,wheel0,wheel1,cmd_vel,prev0,prev1,act0,act1,enabled"));
+  if (line.equalsIgnoreCase("L")) {
+    rl_log = !rl_log;
+    if (rl_log) Serial.println(F("t_ms,pitch,roll,pitch_rate,roll_rate,yaw_rate,wheel0,wheel1,cmd_vel,prev0,prev1,act0,act1,enabled"));
+    return;
   }
-  else if (line.equalsIgnoreCase("Z")) {
-    balance_pitch = PITCH_SIGN * getPitchIMU();
-    port.printf("[RL] balance_pitch = %.4f rad\n", balance_pitch);
-  }
-  else if (line[0] == '?') printStatus(port);
-  else if (line.length() > 2 && c == 'B' && toupper(line[1]) == 'P') balance_pitch = line.substring(2).toFloat();
-  else if (line.length() > 2 && c == 'A' && toupper(line[1]) == 'V') volts_per_action = constrain(line.substring(2).toFloat(), 0.0f, VOLTAGE_LIMIT);
-  else if (c == 'J') startJog(val, val, port);
-  else if (c == 'K') startJog(val, -val, port);
-  else { port.println(F("unknown command, send ? for status")); return; }
+  if (line.equalsIgnoreCase("Z")) { balance_pitch = PITCH_SIGN * getPitchIMU(); printGains(port); return; }
+  if (line.length() < 3) return;
 
-  if (c == 'B' || c == 'A') printStatus(port);
+  char  grp   = toupper(line[0]);
+  char  param = toupper(line[1]);
+  float val   = line.substring(2).toFloat();
+
+  if      (grp == 'S' && param == 'P') pid_stb.Kp = val;
+  else if (grp == 'S' && param == 'I') pid_stb.Ki = val;
+  else if (grp == 'S' && param == 'D') pid_stb.Kd = val;
+  else if (grp == 'V' && param == 'P') pid_vel.Kp = val;
+  else if (grp == 'V' && param == 'I') { pid_vel.Ki = val; pid_vel.reset(); }
+  else if (grp == 'F' && param == 'C') lpf_pitch_cmd.Tf = val;
+  else if (grp == 'A' && param == 'V') volts_per_action = constrain(val, 0.0f, 6.0f);
+
+  printGains(Serial);
+  printGains(bluetooth);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// SETUP — same hardware init as the original EzSpin firmware
+// SETUP
 // ─────────────────────────────────────────────────────────────────────────────
 void setup() {
   Serial.begin(250000);
   bluetooth.begin("FOCBalancer");
   _delay(1000);
 
-  float err = policySelfTest();
-  Serial.printf("[RL] policy self-test max error %.2e %s\n", err, err < 1e-3f ? "OK" : "MISMATCH — re-export!");
-  if (err >= 1e-3f) while (true);
+  float policy_err = policySelfTest();
+  Serial.printf("[RL] policy self-test max error %.2e %s\n", policy_err, policy_err < 1e-3f ? "OK" : "MISMATCH — re-export!");
+  if (policy_err >= 1e-3f) while (true);
 
   if (!initIMU()) {
     Serial.println(F("IMU error - halting!"));
@@ -291,11 +343,9 @@ void setup() {
   motor.initFOC();
   motor2.initFOC();
 
-  motor.target  = 0.0f;
-  motor2.target = 0.0f;
-
-  Serial.println(F("Ready — DISABLED. Commands: E D T L Z BP AV J K ?"));
-  bluetooth.println(F("Ready — DISABLED. Commands: E D T L Z BP AV J K ?"));
+  Serial.println(F("Ready — send 'E' to enable, 'D' to disable"));
+  Serial.println(F("SP/SI/SD  VP/VI  FC  ?=gains"));
+  bluetooth.println(F("SP/SI/SD  VP/VI  FC  ?=gains"));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -309,28 +359,75 @@ void loop() {
   motor.move();
   motor2.move();
 
+  // ── CAN receive — handles enable + cmd_vel + motor commands ──────────────
   receiveCANMessages();
 
+  // ── IMU — update cache every loop ────────────────────────────────────────
   loopIMU();
+
   if (cache_valid) {
     cache_valid = false;
+
+    // Always send IMU so OrangePi can monitor angle even when disabled
     sendIMUData();
+
+    if (use_rl) rlUpdate();
+
+    if (!balancing_enabled) {
+      motor.target  = 0.0f;
+      motor2.target = 0.0f;
+
+    } else if (use_rl) {
+      // ── RL policy: action [-1, 1] per wheel → voltage ───────────────────
+      // Same cut-off as the training env: beyond it the policy was never trained.
+      if (fabsf(rlPitchError()) > FALL_ANGLE || fabsf(obs[1]) > FALL_ANGLE) {
+        balancing_enabled = false;
+        stopMotors();
+        Serial.println(F("[RL] FELL — pitch/roll past FALL_ANGLE"));
+      } else {
+        slotMotor(0).target = constrain(FORWARD_SIGN * rl_action[0] * volts_per_action, -6.0f, 6.0f);
+        slotMotor(1).target = constrain(FORWARD_SIGN * rl_action[1] * volts_per_action, -6.0f, 6.0f);
+        prev_action[0] = rl_action[0];
+        prev_action[1] = rl_action[1];
+      }
+
+    } else {
+      float pitch   = getPitchIMU();
+      float avg_vel = (motor.shaft_velocity + motor2.shaft_velocity) / 2.0f;
+
+      // ── Outer loop: PI velocity → target pitch ──────────────────────────
+      // cmd_vel_linear shifts the velocity setpoint:
+      //   linear > 0 = move forward → robot leans forward slightly
+      //   linear < 0 = move backward → robot leans back slightly
+      float vel_setpoint = cmd_vel_linear * CMD_VEL_LINEAR_SCALE;
+      float cmd    = pid_vel(avg_vel - vel_setpoint);
+      target_pitch = lpf_pitch_cmd(cmd);
+      target_pitch = constrain(target_pitch, -0.35f, 0.35f);
+
+      // ── Inner loop: PID pitch error → base voltage ──────────────────────
+      float voltage = pid_stb(target_pitch - pitch);
+
+      // ── Turning: add angular difference between motors ──────────────────
+      // cmd_vel_angular > 0 = turn left  → motor1 faster, motor2 slower
+      // cmd_vel_angular < 0 = turn right → motor2 faster, motor1 slower
+      float turn = cmd_vel_angular * CMD_VEL_ANGULAR_SCALE;
+
+      motor.target  = constrain(voltage + turn, -6.0f, 6.0f);
+      motor2.target = constrain(voltage - turn, -6.0f, 6.0f);
+    }
+
+    if (use_rl) rlLog();
   }
 
-  // ── Policy at a fixed 100 Hz ─────────────────────────────────────────────
+  // ── CAN encoder feedback at 100 Hz ───────────────────────────────────────
   unsigned long now = micros();
-  if (now - lastControlUs >= CONTROL_PERIOD_US) {
-    if (lastControlUs != 0 && now - lastControlUs > 2 * CONTROL_PERIOD_US) overrun_count++;
-    lastControlUs = now;
-    controlStep();
-  }
-
   if (now - lastFeedbackUs >= FEEDBACK_US) {
     lastFeedbackUs = now;
     sendFeedback();
     sendFeedback2();
   }
 
-  handleCommands(Serial);
-  handleCommands(bluetooth);
+  // ── Serial / Bluetooth tuning ─────────────────────────────────────────────
+  handleTuning(Serial);
+  handleTuning(bluetooth);
 }
