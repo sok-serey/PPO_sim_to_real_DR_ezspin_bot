@@ -11,7 +11,6 @@ balance_bot/
   env.py                   Gymnasium env  (BalanceBot-v0)
 train.py                   PPO training
 play.py                    Watch a trained policy in the MuJoCo viewer
-deploy/                    Run the policy on the EzSpin robot (ESP32 firmware + exporter)
 ```
 
 ## Quick reference
@@ -66,28 +65,33 @@ tensorboard --logdir runs
 ```
 
 Models are saved to `runs/<run>/best_model.zip` and `final_model.zip`.
+ONNX (`.onnx`) and C header (`.h`) models are automatically exported at the end of training.
 
-## Play
+## Export to ONNX & C Header
 
 ```bash
-python play.py runs/<run>/best_model.zip      # Linux
-mjpython play.py runs/<run>/best_model.zip    # macOS: the viewer needs mjpython
-mjpython play.py runs/<run>/best_model.zip --cmd-vel 0.3   # if trained with --command-vel
+# Export SB3 .zip to ONNX and pure C header (.h):
+python export_onnx.py runs/<run>/best_model.zip
+
+# Or convert any existing ONNX to C header:
+python onnx_to_c.py runs/<run>/best_model.onnx firmware/actor.h
+```
+
+## Play & Parallel 3D Viewer
+
+```bash
+# View 8 robots balancing in parallel in MuJoCo:
+python play_parallel.py                           # auto-watches newest trained policy
+python play_parallel.py runs/<run>/best_model.zip # specific model with 8 robots
+
+# Or via play.py:
+python play.py runs/<run>/best_model.zip --n-robots 8
+python play.py runs/<run>/best_model.zip          # single robot
 ```
 
 **macOS note:** use `mjpython` (installed with the `mujoco` package) for anything
 that opens the viewer. Training runs with plain `python`. On Apple Silicon keep
 `--device cpu`, because small MLP policies train faster on CPU than on MPS.
-
-## Deploy to the real robot
-
-See [deploy/README.md](deploy/README.md): export the policy to a C header, flash the
-EzSpin ESP32 firmware, and calibrate the signs before enabling.
-
-```bash
-deploy/sync_ezspin.sh
-python deploy/export_policy.py runs/ppo_full/best_model.zip
-```
 
 ## Web viewer
 
@@ -106,10 +110,10 @@ tensorboard --logdir runs --bind_all    # http://<machine-ip>:6006
 |---|---|
 | Control rate | 100 Hz (sim 500 Hz, frame_skip 5) |
 | Action (2) | left/right wheel torque, normalized to [-1, 1] (±0.3 N·m per wheel) |
-| Observation (10) | pitch, roll, pitch rate, roll rate, yaw rate, 2 wheel velocities, velocity command, previous action |
-| Reward | upright bonus − pitch, pitch rate, speed-tracking error, yaw rate, effort and action-change penalties; −10 on fall |
+| Observation (4) | `[pitch, pitch_rate, left_wheel_vel * 0.1, right_wheel_vel * 0.1]` (real-robot matched; +1 if `--command-vel`) |
+| Reward | upright bonus − pitch error, pitch rate, speed-tracking error, yaw rate, effort and action-change penalties; −10 on fall |
 | Termination | pitch error or \|roll\| > 0.6 rad; truncated at 1000 steps (10 s) |
-| Randomization | initial lean ±0.15 rad, heading, mass ±20 %, friction ±30 %, COM ±5 mm, sensor noise |
+| Domain Randomization | mass (±20%), ground friction (±40%), COM offset (±6 mm), joint damping & stiction, asymmetric motor scales (±15%), motor deadband, actuator lag, sensor calibration biases (pitch ±2°, gyro ±1.1°/s), Gaussian sensor noise, random external impulse pushes |
 
 Observations use only what a real robot can measure (IMU and wheel encoders),
 so a policy can later be moved to hardware.

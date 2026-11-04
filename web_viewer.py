@@ -48,7 +48,7 @@ def visual_geoms() -> list[dict]:
 class Sim:
     def __init__(self, model_arg: str | None):
         self.model_arg = model_arg
-        self.env = gym.make("BalanceBot-v0")
+        self.env = gym.make("BalanceBot-v0", push_disturbances=False)
         self.u = self.env.unwrapped
         self.policy, self.policy_path, self.policy_mtime = None, None, 0.0
         self.lock = threading.Lock()
@@ -73,9 +73,18 @@ class Sim:
         if path == self.policy_path and mtime == self.policy_mtime:
             return
         try:
-            self.policy = PPO.load(path, device="cpu")
+            new_policy = PPO.load(path, device="cpu")
+            obs_dim = new_policy.observation_space.shape[0]
+            if obs_dim != self.env.observation_space.shape[0]:
+                obs_mode = "full" if obs_dim == 10 else "robot"
+                command_vel = obs_dim in (5, 10)
+                self.env.close()
+                self.env = gym.make("BalanceBot-v0", obs_mode=obs_mode, command_vel=command_vel, push_disturbances=False)
+                self.u = self.env.unwrapped
+                self.reset_request = True
+            self.policy = new_policy
             self.policy_path, self.policy_mtime = path, mtime
-            print(f"loaded policy {path}")
+            print(f"loaded policy {path} (obs_dim={obs_dim})")
         except Exception as e:  # file may be mid-write by EvalCallback
             print(f"policy load failed ({e}), retrying")
 
