@@ -1,0 +1,19 @@
+# Normalize text files to LF in the repository
+* text=auto
+
+# Binary assets: never convert line endings or diff
+*.STL  binary
+*.stl  binary
+*.zip  binary
+*.onnx binary
+*.npz  binary
+*.png  binary
+*.jpg  binary
+*.gif  binary
+*.mp4  binary
+*.obj  -diff
+
+# Generated network weights (large C arrays)
+actor.h          linguist-generated=true -diff
+best_model.h     linguist-generated=true -diff
+final_model.h    linguist-generated=true -diff

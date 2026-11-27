@@ -1,11 +1,27 @@
+# Python
 __pycache__/
 *.pyc
+*.egg-info/
 .venv/
 venv/
+
+# Training output (deployed policies are force-added: git add -f <file>)
 runs/
-*.egg-info/
+cmd_mission/runs/
+*.log
 MUJOCO_LOG.TXT
-.vscode/
+
+# Archives (local backups of firmware / app folders)
 *.zip
 
+# Android build output
+cmd_mission/android_app/.gradle/
+cmd_mission/android_app/build/
+cmd_mission/android_app/app/build/
+cmd_mission/android_app/local.properties
 
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

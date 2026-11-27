@@ -1,134 +1,175 @@
-# balance_bot_rl
+# Sim-to-Real PPO for a Two-Wheel Self-Balancing Robot
 
-Train a two-wheel self-balancing robot in [MuJoCo](https://mujoco.org) with
-reinforcement learning (PPO from Stable-Baselines3).
+**Train in MuJoCo with domain randomization → run the same neural network on an ESP32 → drive it from your phone.**
+
+A complete sim-to-real reinforcement learning pipeline for the EzSpin two-wheel balancing robot:
+CAD → MuJoCo model → Gymnasium environment → PPO (Stable-Baselines3) → ONNX → dependency-free C header → ESP32 firmware.
+The policy is trained only in simulation and deployed to the real robot **with no fine-tuning on hardware**.
+
+<p align="center">
+  <img src="docs/media/sim_balance.gif" width="640" alt="PPO policy balancing in MuJoCo with domain randomization">
+  <br><em>Simulation: the trained policy balancing and holding its start position in MuJoCo.</em>
+</p>
+
+## Demo: real robot
+
+<!--
+  To add the real-robot video: edit this README on github.com, drag your .mp4 into the editor
+  (max 100 MB), and GitHub will insert a https://github.com/user-attachments/assets/... link here.
+  That link renders as an inline video player. Then delete this comment.
+-->
+
+> 🎥 *Real-robot test video coming soon.*
+
+## Highlights
+
+- **Two stages, both running on hardware**
+  - **Stage 1: balance & hold position.** 5 observations, keeps the robot upright and returns it to where it started.
+  - **Stage 2: RC driving.** 6 observations, tracks forward-velocity and yaw-rate commands sent from a phone thumbstick over Wi-Fi.
+- **Real-robot-matched observations.** The policy only sees what the robot can measure: IMU pitch, gyro pitch rate and wheel encoder speeds.
+- **Heavy domain randomization** of mass, friction, centre of mass, joint damping, motor gains, deadband, actuator lag, sensor bias and noise, and random pushes.
+- **No ML runtime on the MCU.** The 64×64 MLP is exported to a plain C header (`actor.h`) and runs at 100 Hz on the ESP32.
+- **Tooling:** parallel multi-robot MuJoCo viewer, browser-based three.js viewer, keyboard teleoperation in sim, live training watcher, and an Android RC app.
+
+## Pipeline
+
+```mermaid
+flowchart LR
+    A["SolidWorks CAD<br/>URDF export"] --> B["MuJoCo MJCF<br/>balance_bot.xml"]
+    B --> C["Gymnasium env<br/>+ domain randomization"]
+    C --> D["PPO training<br/>Stable-Baselines3"]
+    D --> E["best_model.zip"]
+    E --> F["ONNX export"]
+    F --> G["actor.h<br/>pure-C MLP"]
+    G --> H["ESP32 firmware<br/>SimpleFOC + MPU6050"]
+    H --> I(("Real robot"))
+    P["Phone thumbstick<br/>Wi-Fi WebSocket"] -. "Stage 2: v, ω commands" .-> H
+```
+
+## Results
+
+| | Stage 1: balance & hold | Stage 2: RC velocity / yaw |
+|---|---|---|
+| Policy input | `pitch, pitch_rate, ω_L, ω_R, x` (5) | `pitch, pitch_rate, ω_L, ω_R, v_cmd, ω_cmd` (6) |
+| Network | MLP 64 × 64, tanh | MLP 64 × 64 (separate π / V) |
+| Training | 1.5 M steps, 8 parallel envs | 1.0 M steps, 8 parallel envs |
+| Sim evaluation | Full 1000-step episode, every evaluation (best mean reward 917.6) | Full 1000-step episode in all 5 benchmark scenarios: forward, backward, turn L/R, standstill (mean reward 3850.7) |
+| Deployed model | [`runs/ppo_pos_stay_origin/`](runs/ppo_pos_stay_origin) | [`cmd_mission/runs/cmd_v2/`](cmd_mission/runs/cmd_v2) |
+| Firmware | [`firmware/ezspin_robot_balancing/`](firmware/ezspin_robot_balancing) | [`cmd_mission/firmware_ezspin_rc/`](cmd_mission/firmware_ezspin_rc) |
+
+## Closing the sim-to-real gap
+
+| Technique | Where |
+|---|---|
+| Observations limited to on-board sensors (MPU6050 + wheel encoders), with per-episode calibration bias and Gaussian noise | [`balance_bot/env.py`](balance_bot/env.py) |
+| Dynamics randomization: mass ±20 %, ground friction ±40 %, CoM offset ±6 mm, wheel damping ×0.7–1.5, static friction | `reset_model()` |
+| Actuator randomization: per-wheel motor gain ±15 %, deadband up to 0.03, first-order lag up to 0.25 | `step()` |
+| Sensor bias: pitch ±2°, gyro ±1.1 °/s, wheel speed, position | `reset_model()` |
+| Random horizontal pushes of 1–2.5 N on the chassis | `step()` |
+| Equilibrium mapping: the CAD model balances at a 0.31 rad lean, and the firmware adds `sim_pitch_eq` so the real robot's upright maps to the sim's equilibrium | firmware `.ino` |
+| On-robot pitch-zero calibration (`C` command, stored in flash) | firmware `.ino` |
+| Action low-pass filter, torque scaling, ±6 V clamp, fall cutoff at 0.6 rad | firmware `.ino` |
+| Command slew-rate limiting for smooth RC driving | `firmware_ezspin_rc.ino` |
+
+## Repository layout
 
 ```
-cad/bot_balancing_urdf/   original SolidWorks URDF export (source of truth for the model)
-balance_bot/
-  assets/balance_bot.xml   MJCF robot model converted from the URDF
-  assets/meshes/           STL meshes from the export
-  env.py                   Gymnasium env  (BalanceBot-v0)
-train.py                   PPO training
-play.py                    Watch a trained policy in the MuJoCo viewer
+├── balance_bot/                 MuJoCo robot model + Gymnasium env (BalanceBot-v0)
+│   ├── assets/balance_bot.xml   MJCF converted from the URDF
+│   ├── assets/meshes/           STL meshes
+│   └── env.py                   env, reward, domain randomization
+├── train.py                     Stage 1: PPO training (auto-exports ONNX + C header)
+├── test_policy.py               Stage 1: viewer / headless benchmark / push test
+├── play.py, play_parallel.py    MuJoCo viewer (single robot or N robots in parallel)
+├── web_viewer.py, web/          Browser three.js viewer (no GPU needed on the server)
+├── export_onnx.py, onnx_to_c.py SB3 .zip → ONNX → C header
+├── firmware/
+│   └── ezspin_robot_balancing/  Stage 1 ESP32 firmware (Arduino, SimpleFOC)
+├── cmd_mission/                 Stage 2: command-velocity RC driving
+│   ├── env_cmd.py               6-obs env with velocity + yaw tracking
+│   ├── train_cmd.py             training (auto-exports actor.h into the firmware)
+│   ├── test_cmd.py              keyboard teleoperation in MuJoCo
+│   ├── watch_train.py           live viewer while training
+│   ├── web_viewer_cmd.py        browser viewer
+│   ├── firmware_ezspin_rc/      Stage 2 ESP32 firmware (Wi-Fi AP + phone joystick)
+│   └── android_app/             Android RC app (or install the web page as a PWA)
+├── cad/bot_balancing_urdf/      SolidWorks URDF export (source of the model)
+└── runs/                        trained policies (deployed models + the original 10-obs baseline)
 ```
 
-## Quick reference
+## Quick start
 
 ```bash
-source .venv/bin/activate
+git clone https://github.com/sok-serey/PPO_sim_to_real_DR_ezspin_bot.git
+cd PPO_sim_to_real_DR_ezspin_bot
 
-# Train in the background, log to a file
-nohup python train.py --run-dir runs/ppo_full > runs/ppo_full.log 2>&1 &
-tail -f runs/ppo_full.log                  # progress (Ctrl+C stops tail, not training)
-grep "Eval num_timesteps" runs/ppo_full.log | tail -3   # latest eval scores
-pgrep -af train.py                         # still training? (no output = done)
-
-# Watch
-nohup python web_viewer.py > runs/web_viewer.log 2>&1 &              # http://<machine-ip>:8000
-nohup tensorboard --logdir runs --bind_all > runs/tensorboard.log 2>&1 &  # http://<machine-ip>:6006
-python play.py runs/ppo_full/best_model.zip                          # MuJoCo desktop window
-hostname -I                                # this machine's IP
-
-# Stop background processes
-pkill -f web_viewer.py; pkill -f tensorboard; pkill -f train.py
-
-# Save a trained model to git (runs/ is ignored, so force-add)
-git add -f runs/ppo_full/best_model.zip runs/ppo_full/final_model.zip
-git commit -m "Update trained policy" && git push
-```
-
-A run is finished when the log ends with `Saved to runs/<run>`. Eval reward near
-1000 means it balanced for the full 10 s episode every time.
-
-## Setup
-
-```bash
-python3 -m venv .venv && source .venv/bin/activate   # or: uv venv && source .venv/bin/activate
+python -m venv .venv
+.venv\Scripts\activate            # Windows
+# source .venv/bin/activate       # Linux / macOS
 pip install -r requirements.txt
 ```
 
-## Look at the model
+### Watch the trained policies
 
 ```bash
-python -m mujoco.viewer --mjcf=balance_bot/assets/balance_bot.xml    # Linux
-mjpython -m mujoco.viewer --mjcf=balance_bot/assets/balance_bot.xml  # macOS
+python test_policy.py                           # Stage 1, MuJoCo viewer
+python test_policy.py --no-render --steps 1000  # Stage 1, headless benchmark
+python play_parallel.py runs/ppo_pos_stay_origin/best_model.zip --n-robots 8
+python cmd_mission/test_cmd.py                  # Stage 2, drive with W/A/S/D
+python web_viewer.py                            # browser viewer at http://localhost:9000
 ```
 
-## Train
+> **macOS:** use `mjpython` instead of `python` for anything that opens the MuJoCo viewer.
+
+### Train
 
 ```bash
-python train.py                        # 2M steps, 8 parallel envs
-python train.py --timesteps 300000     # quick run, already balances (~3-5 min on CPU)
-python train.py --command-vel          # also learn to drive at a commanded forward speed
-tensorboard --logdir runs
+# Stage 1: balance + hold position (5 obs)
+python train.py --timesteps 2000000 --n-envs 8 --obs-mode robot_pos
+
+# Stage 2: RC velocity / yaw commands (6 obs)
+python cmd_mission/train_cmd.py --timesteps 2000000 --n-envs 8
+
+tensorboard --logdir runs        # or cmd_mission/runs
 ```
 
-Models are saved to `runs/<run>/best_model.zip` and `final_model.zip`.
-ONNX (`.onnx`) and C header (`.h`) models are automatically exported at the end of training.
+Training saves `best_model.zip` / `final_model.zip` and exports `.onnx` and a C header automatically.
+Stage 2 also copies `actor.h` straight into `cmd_mission/firmware_ezspin_rc/`.
 
-## Export to ONNX & C Header
+### Export manually
 
 ```bash
-# Export SB3 .zip to ONNX and pure C header (.h):
-python export_onnx.py runs/<run>/best_model.zip
-
-# Or convert any existing ONNX to C header:
-python onnx_to_c.py runs/<run>/best_model.onnx firmware/actor.h
+python export_onnx.py runs/<run>/best_model.zip                 # → .onnx + .h
+python onnx_to_c.py runs/<run>/best_model.onnx firmware/ezspin_robot_balancing/actor.h
+python cmd_mission/export_cmd.py cmd_mission/runs/<run>/best_model.zip
 ```
 
-## Play & Parallel 3D Viewer
+## Deploy to the robot
 
-```bash
-# View 8 robots balancing in parallel in MuJoCo:
-python play_parallel.py                           # auto-watches newest trained policy
-python play_parallel.py runs/<run>/best_model.zip # specific model with 8 robots
+1. Copy the exported `actor.h` into the firmware folder (Stage 2 training does this for you).
+2. Open the sketch in the Arduino IDE and flash the ESP32. Libraries: SimpleFOC and ESP32-TWAI-CAN, plus ESPAsyncWebServer and ArduinoJson for Stage 2.
+   - Stage 1: `firmware/ezspin_robot_balancing/ezspin_robot_balancing.ino`
+   - Stage 2: `cmd_mission/firmware_ezspin_rc/firmware_ezspin_rc.ino`
+3. Hold the robot upright and send `C` over serial to calibrate pitch zero (saved to flash).
+   - Stage 1 also has `?` status, `M` motor direction, `G` gyro sign and `S<scale>` power.
+   - Stage 2 starts with the motors off: `C` calibrates and starts, `E` enables, `D` disables.
+4. **Stage 2:** connect your phone to the `BalanceBot` Wi-Fi network, open `http://192.168.4.1`, and drive with the thumbstick.
+   See [`cmd_mission/README.md`](cmd_mission/README.md) for details.
 
-# Or via play.py:
-python play.py runs/<run>/best_model.zip --n-robots 8
-python play.py runs/<run>/best_model.zip          # single robot
-```
-
-**macOS note:** use `mjpython` (installed with the `mujoco` package) for anything
-that opens the viewer. Training runs with plain `python`. On Apple Silicon keep
-`--device cpu`, because small MLP policies train faster on CPU than on MPS.
-
-## Web viewer
-
-Watch the newest trained policy in a browser from any device on your network
-(it reloads automatically while training). No GPU or display is needed on the
-server, because the browser renders the STL meshes with three.js.
-
-```bash
-python web_viewer.py                    # http://<machine-ip>:8000
-tensorboard --logdir runs --bind_all    # http://<machine-ip>:6006
-```
-
-## Environment
+## Simulation model
 
 | | |
 |---|---|
-| Control rate | 100 Hz (sim 500 Hz, frame_skip 5) |
-| Action (2) | left/right wheel torque, normalized to [-1, 1] (±0.3 N·m per wheel) |
-| Observation (4) | `[pitch, pitch_rate, left_wheel_vel * 0.1, right_wheel_vel * 0.1]` (real-robot matched; +1 if `--command-vel`) |
-| Reward | upright bonus − pitch error, pitch rate, speed-tracking error, yaw rate, effort and action-change penalties; −10 on fall |
-| Termination | pitch error or \|roll\| > 0.6 rad; truncated at 1000 steps (10 s) |
-| Domain Randomization | mass (±20%), ground friction (±40%), COM offset (±6 mm), joint damping & stiction, asymmetric motor scales (±15%), motor deadband, actuator lag, sensor calibration biases (pitch ±2°, gyro ±1.1°/s), Gaussian sensor noise, random external impulse pushes |
+| Robot | 0.666 kg total, wheel radius 34 mm, track width 117 mm (from the CAD/URDF) |
+| Physics | MuJoCo, 500 Hz (`timestep 0.002`, implicitfast) |
+| Control | 100 Hz (`frame_skip 5`), episodes of 1000 steps |
+| Action | left/right wheel torque in [-1, 1] |
+| Termination | pitch error or roll > 0.6 rad; Stage 1 also stops past 0.8 m from the origin |
 
-Observations use only what a real robot can measure (IMU and wheel encoders),
-so a policy can later be moved to hardware.
+The CAD centre of mass sits ~3 cm behind the axle, so the model balances at a lean of about **0.31 rad (18°)**.
+The env computes this as `pitch_eq`, and the firmware offsets real readings by the same amount.
 
-## Robot model notes
+## Acknowledgements
 
-Masses, inertias and meshes come from the URDF (total 0.666 kg, wheel radius
-0.034 m, track 0.117 m).
-
-- **The robot balances at a lean.** The base's centre of mass is 3 cm behind the
-  axle (URDF `x = -0.0296`), so equilibrium is at a pitch of about **0.31 rad (18°)**.
-  The env computes this as `pitch_eq` and rewards staying near it. If the real
-  robot stands closer to vertical, the CAD mass properties are off. Fix the
-  `<inertial>` of `chassis` in `balance_bot.xml`.
-- **Motor torque:** `gear="0.3"` is a placeholder (N·m at full command). Set it
-  to your motor's stall torque × gear ratio, otherwise the policy will not transfer.
-- The URDF's `left_wheel_link` is on −y and `right_wheel_link` on +y. Check
-  this against your wiring.
+- Initial MuJoCo model, Gymnasium environment and PPO pipeline by [m-dear](https://github.com/m-dear) ([balance_bot_rl](https://github.com/m-dear/balance_bot_rl)).
+- [MuJoCo](https://mujoco.org), [Gymnasium](https://gymnasium.farama.org), [Stable-Baselines3](https://stable-baselines3.readthedocs.io), [SimpleFOC](https://simplefoc.com), and the I2Cdev / MPU6050 library by Jeff Rowberg (bundled under the firmware `src/` folders).

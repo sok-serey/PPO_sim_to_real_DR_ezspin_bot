@@ -7,7 +7,7 @@ Usage:
     python onnx_to_c.py <onnx_path> [output_h_path]
 
 Example:
-    python onnx_to_c.py runs/ppo_full_dr/best_model.onnx firmware/actor.h
+    python onnx_to_c.py runs/ppo_pos_stay_origin/best_model.onnx firmware/ezspin_robot_balancing/actor.h
 """
 
 import argparse
