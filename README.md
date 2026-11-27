@@ -6,20 +6,19 @@ A complete sim-to-real reinforcement learning pipeline for the EzSpin two-wheel 
 CAD → MuJoCo model → Gymnasium environment → PPO (Stable-Baselines3) → ONNX → dependency-free C header → ESP32 firmware.
 The policy is trained only in simulation and deployed to the real robot **with no fine-tuning on hardware**.
 
-<p align="center">
-  <img src="docs/media/sim_balance.gif" width="640" alt="PPO policy balancing in MuJoCo with domain randomization">
-  <br><em>Simulation: the trained policy balancing and holding its start position in MuJoCo.</em>
-</p>
+## Demo: simulation → real robot
 
-## Demo: real robot
+| Simulation (MuJoCo) | Real robot |
+|:---:|:---:|
+| [<img src="docs/media/sim_play_preview.gif" width="420" alt="Trained PPO policy balancing in MuJoCo">](docs/media/sim_play.mp4) | [<img src="docs/media/real_robot_preview.gif" width="420" alt="Real EzSpin robot balancing and driven from a phone">](docs/media/real_robot_test.mp4) |
+| `play.py` running the trained weights (`runs/ppo_pos_stay_origin`) with domain randomization and random pushes. 10 s episode, no falls. | The same kind of policy running on the ESP32: the robot balances while being driven with the phone thumbstick over Wi-Fi (Stage 2). |
+| [▶ Full video (MP4)](docs/media/sim_play.mp4) | [▶ Full video (MP4)](docs/media/real_robot_test.mp4) |
 
-<!--
-  To add the real-robot video: edit this README on github.com, drag your .mp4 into the editor
-  (max 100 MB), and GitHub will insert a https://github.com/user-attachments/assets/... link here.
-  That link renders as an inline video player. Then delete this comment.
--->
+Re-create the simulation clip yourself:
 
-> 🎥 *Real-robot test video coming soon.*
+```bash
+python play.py runs/ppo_pos_stay_origin/best_model.zip --episodes 1 --push --record sim_play.mp4
+```
 
 ## Highlights
 
