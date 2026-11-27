@@ -8,11 +8,23 @@ The policy is trained only in simulation and deployed to the real robot **with n
 
 ## Demo: simulation → real robot
 
-| Simulation (MuJoCo) | Real robot |
-|:---:|:---:|
-| [<img src="docs/media/sim_play_preview.gif" width="420" alt="Trained PPO policy balancing in MuJoCo">](docs/media/sim_play.mp4) | [<img src="docs/media/real_robot_preview.gif" width="420" alt="Real EzSpin robot balancing and driven from a phone">](docs/media/real_robot_test.mp4) |
-| `play.py` running the trained weights (`runs/ppo_pos_stay_origin`) with domain randomization and random pushes. 10 s episode, no falls. | The same kind of policy running on the ESP32: the robot balances while being driven with the phone thumbstick over Wi-Fi (Stage 2). |
-| [▶ Full video (MP4)](docs/media/sim_play.mp4) | [▶ Full video (MP4)](docs/media/real_robot_test.mp4) |
+### 🖥️ Simulation (MuJoCo)
+
+<p align="center">
+  <img src="docs/media/sim_play.gif" width="720" alt="Trained PPO policy balancing in MuJoCo">
+</p>
+
+`play.py` running the trained weights (`runs/ppo_pos_stay_origin`) with domain randomization and random pushes: a 10 s episode with no falls.
+
+### 🤖 Real robot
+
+<p align="center">
+  <img src="docs/media/real_robot.gif" width="720" alt="Real EzSpin robot balancing and driven from a phone">
+</p>
+
+The policy running on the ESP32: the robot balances while being driven with the phone thumbstick over Wi-Fi (Stage 2).
+
+<sub>Full-quality videos: [simulation MP4](docs/media/sim_play.mp4) · [real robot MP4](docs/media/real_robot_test.mp4)</sub>
 
 Re-create the simulation clip yourself:
 
